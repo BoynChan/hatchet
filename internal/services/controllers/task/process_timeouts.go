@@ -11,6 +11,7 @@ import (
 	"github.com/hatchet-dev/hatchet/internal/msgqueue"
 	tasktypes "github.com/hatchet-dev/hatchet/internal/services/shared/tasktypes/v1"
 	"github.com/hatchet-dev/hatchet/pkg/enums"
+	"github.com/hatchet-dev/hatchet/pkg/integrations/metrics/prometheus"
 	v1 "github.com/hatchet-dev/hatchet/pkg/repository"
 	"github.com/hatchet-dev/hatchet/pkg/telemetry"
 )
@@ -32,7 +33,7 @@ func (tc *TasksControllerImpl) processTaskTimeouts(ctx context.Context, tenantId
 		return false, fmt.Errorf("could not list step runs to timeout for tenant %s: %w", tenantId, err)
 	}
 
-	err = tc.processFailTasksResponse(ctx, tenantIdUUID, res.FailTasksResponse)
+	err = tc.processFailTasksResponse(ctx, tenantIdUUID, res.FailTasksResponse, prometheus.TaskFailureReasonTimeout)
 
 	if err != nil {
 		return false, fmt.Errorf("could not process fail tasks response: %w", err)

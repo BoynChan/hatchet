@@ -891,7 +891,7 @@ func (tc *TasksControllerImpl) handleTaskFailed(ctx context.Context, tenantId uu
 		}
 	}
 
-	err = tc.processFailTasksResponse(ctx, tenantId, res)
+	err = tc.processFailTasksResponse(ctx, tenantId, res, prometheus.TaskFailureReasonExecution)
 
 	if err != nil {
 		err = fmt.Errorf("could not process fail tasks response: %w", err)
@@ -913,7 +913,7 @@ func (tc *TasksControllerImpl) handleTaskFailed(ctx context.Context, tenantId uu
 	return nil
 }
 
-func (tc *TasksControllerImpl) processFailTasksResponse(ctx context.Context, tenantId uuid.UUID, res *v1.FailTasksResponse) error {
+func (tc *TasksControllerImpl) processFailTasksResponse(ctx context.Context, tenantId uuid.UUID, res *v1.FailTasksResponse, reason prometheus.TaskFailureReason) error {
 	ctx, span := telemetry.NewSpan(ctx, "TasksControllerImpl.processFailTasksResponse")
 	defer span.End()
 
@@ -924,13 +924,15 @@ func (tc *TasksControllerImpl) processFailTasksResponse(ctx context.Context, ten
 	})
 
 	internalEventsWithoutRetries := make([]v1.InternalTaskEvent, 0)
+	releasedQueues := indexReleasedTaskQueues(res.ReleasedTasks)
 
 	tenantMetricsEnabled := tc.promGate.Enabled(ctx, tenantId)
 
-	recordFailedTask := func() {
+	recordFailedTask := func(queue string) {
 		prometheus.FailedTasks.Inc()
 		if tenantMetricsEnabled {
 			prometheus.TenantFailedTasks.WithLabelValues(tenantId.String()).Inc()
+			prometheus.EventHooks.RecordFailure(tenantId.String(), queue, reason)
 		}
 	}
 
@@ -945,7 +947,7 @@ func (tc *TasksControllerImpl) processFailTasksResponse(ctx context.Context, ten
 		}
 
 		internalEventsWithoutRetries = append(internalEventsWithoutRetries, e)
-		recordFailedTask()
+		recordFailedTask(releasedQueues.queueFor(e.TaskID, e.RetryCount))
 	}
 
 	taskIdsWithInternalEvent := enumerables.ToSet(res.InternalEvents, func(event v1.InternalTaskEvent) int64 {
@@ -954,6 +956,9 @@ func (tc *TasksControllerImpl) processFailTasksResponse(ctx context.Context, ten
 
 	// operator step children have no internal event, they satisfy their orchestrator's entry directly
 	for _, task := range res.ReleasedTasks {
+		if task == nil {
+			continue
+		}
 		if _, isRetried := retriedTaskIds[task.ID]; isRetried || !task.IsCurrentRetry || !v1.IsOperatorStepChild(task) {
 			continue
 		}
@@ -962,7 +967,7 @@ func (tc *TasksControllerImpl) processFailTasksResponse(ctx context.Context, ten
 			continue
 		}
 
-		recordFailedTask()
+		recordFailedTask(task.Queue)
 	}
 
 	tc.notifyQueuesOnCompletion(ctx, tenantId, res.ReleasedTasks)

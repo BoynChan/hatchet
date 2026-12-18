@@ -100,7 +100,7 @@ func (tc *TasksControllerImpl) processTaskReassignments(ctx context.Context, ten
 		}
 	}
 
-	err = tc.processFailTasksResponse(ctx, tenantIdUUID, res)
+	err = tc.processFailTasksResponse(ctx, tenantIdUUID, res, prometheus.TaskFailureReasonReassignment)
 
 	if err != nil {
 		return false, fmt.Errorf("could not process fail tasks response: %w", err)
