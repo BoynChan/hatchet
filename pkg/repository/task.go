@@ -104,6 +104,9 @@ type CreateTaskOpts struct {
 	// (optional) The priority of a task, between 1 and 3
 	Priority *int32
 
+	// (optional) Per-run override for schedule_timeout (e.g. "60s", "5m")
+	ScheduleTimeout *string
+
 	// (optional) the child index for the task
 	ChildIndex *int64
 
@@ -2693,6 +2696,27 @@ func taskDisplayNamePrefix(stepConfig *sqlcv1.ListStepsByIdsRow) string {
 	return stepConfig.ReadableId.String
 }
 
+func resolveTaskScheduleTimeout(stepConfig *sqlcv1.ListStepsByIdsRow, task CreateTaskOpts) string {
+	if stepConfig.IsDagOrchestrator {
+		return stepConfig.ScheduleTimeout
+	}
+
+	if task.ScheduleTimeout != nil {
+		if ValidateScheduleTimeout(*task.ScheduleTimeout) == nil {
+			return *task.ScheduleTimeout
+		}
+		return stepConfig.ScheduleTimeout
+	}
+
+	if len(task.AdditionalMetadata) > 0 {
+		if override, err := ParseScheduleTimeoutOverride(task.AdditionalMetadata); err == nil && override != nil {
+			return *override
+		}
+	}
+
+	return stepConfig.ScheduleTimeout
+}
+
 func (r *sharedRepository) insertTasks(
 	ctx context.Context,
 	tx sqlcv1.DBTX,
@@ -2773,7 +2797,7 @@ func (r *sharedRepository) insertTasks(
 		stepReadableIds[i] = stepConfig.ReadableId.String
 		workflowIds[i] = stepConfig.WorkflowId
 		workflowVersionIds[i] = stepConfig.WorkflowVersionId
-		scheduleTimeouts[i] = stepConfig.ScheduleTimeout
+		scheduleTimeouts[i] = resolveTaskScheduleTimeout(stepConfig, task)
 		stepTimeouts[i] = stepConfig.Timeout.String
 		externalIds[i] = task.ExternalId
 		displayNames[i] = fmt.Sprintf("%s-%d", taskDisplayNamePrefix(stepConfig), unix)

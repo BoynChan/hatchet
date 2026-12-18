@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"testing"
@@ -9,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	v1contracts "github.com/hatchet-dev/hatchet/internal/services/shared/proto/v1"
+	"github.com/hatchet-dev/hatchet/pkg/constants"
 	"github.com/hatchet-dev/hatchet/pkg/repository/sqlcv1"
 )
 
@@ -119,4 +122,115 @@ func Test_ensureTraceparent_inherits_when_present(t *testing.T) {
 		"span_id from SDK is preserved (not overwritten)")
 	assert.Nil(t, m["hatchet__traceparent_parent_span_id"],
 		"no separate parent span_id key stored")
+}
+
+func TestParseScheduleTimeoutOverride(t *testing.T) {
+	tests := []struct {
+		name    string
+		meta    string
+		want    string
+		wantNil bool
+		wantErr bool
+	}{
+		{name: "empty metadata", meta: "", wantNil: true},
+		{name: "whitespace metadata", meta: "   ", wantNil: true},
+		{name: "null metadata", meta: "null", wantNil: true},
+		{name: "invalid json deferred to ValidateJSONB", meta: "{bad", wantNil: true},
+		{name: "absent key", meta: `{"caller":"chat-image"}`, wantNil: true},
+		{name: "valid seconds", meta: `{"hatchet__schedule_timeout":"60s"}`, want: "60s"},
+		{name: "valid minutes", meta: `{"hatchet__schedule_timeout":"5m"}`, want: "5m"},
+		{name: "valid compound", meta: `{"hatchet__schedule_timeout":"1m30s"}`, want: "1m30s"},
+		{name: "valid millis", meta: `{"hatchet__schedule_timeout":"1500ms"}`, want: "1500ms"},
+		{name: "non-string value", meta: `{"hatchet__schedule_timeout":60}`, wantErr: true},
+		{name: "null value", meta: `{"hatchet__schedule_timeout":null}`, wantErr: true},
+		{name: "empty string", meta: `{"hatchet__schedule_timeout":""}`, wantErr: true},
+		{name: "zero duration", meta: `{"hatchet__schedule_timeout":"0s"}`, wantErr: true},
+		{name: "negative duration", meta: `{"hatchet__schedule_timeout":"-30s"}`, wantErr: true},
+		{name: "missing unit", meta: `{"hatchet__schedule_timeout":"60"}`, wantErr: true},
+		{name: "legacy day unit rejected", meta: `{"hatchet__schedule_timeout":"1d"}`, wantErr: true},
+		{name: "overflow duration rejected", meta: `{"hatchet__schedule_timeout":"9999999999999h"}`, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseScheduleTimeoutOverride([]byte(tc.meta))
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			if tc.wantNil {
+				assert.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				assert.Equal(t, tc.want, *got)
+			}
+		})
+	}
+}
+
+func TestNewTriggerTaskData_ScheduleTimeoutOverride(t *testing.T) {
+	repo := &sharedRepository{}
+	tenantID := uuid.New()
+
+	t.Run("extracts valid override and preserves metadata", func(t *testing.T) {
+		meta := `{"caller":"chat-image","` + constants.ScheduleTimeoutKey.String() + `":"45s"}`
+		data, err := repo.NewTriggerTaskData(context.Background(), tenantID, &v1contracts.TriggerWorkflowRequest{
+			Name:               "my-queue",
+			Input:              "{}",
+			AdditionalMetadata: &meta,
+		}, nil)
+		require.NoError(t, err)
+		require.NotNil(t, data.ScheduleTimeout)
+		assert.Equal(t, "45s", *data.ScheduleTimeout)
+		assert.JSONEq(t, meta, string(data.AdditionalMetadata))
+	})
+
+	t.Run("nil when absent", func(t *testing.T) {
+		meta := `{"caller":"creator-image"}`
+		data, err := repo.NewTriggerTaskData(context.Background(), tenantID, &v1contracts.TriggerWorkflowRequest{
+			Name:               "my-queue",
+			Input:              "{}",
+			AdditionalMetadata: &meta,
+		}, nil)
+		require.NoError(t, err)
+		assert.Nil(t, data.ScheduleTimeout)
+	})
+
+	t.Run("rejects invalid override as TriggerOptInvalidArgumentError", func(t *testing.T) {
+		meta := `{"` + constants.ScheduleTimeoutKey.String() + `":"0s"}`
+		data, err := repo.NewTriggerTaskData(context.Background(), tenantID, &v1contracts.TriggerWorkflowRequest{
+			Name:               "my-queue",
+			Input:              "{}",
+			AdditionalMetadata: &meta,
+		}, nil)
+		require.Error(t, err)
+		assert.Nil(t, data)
+		var invalidErr *TriggerOptInvalidArgumentError
+		assert.ErrorAs(t, err, &invalidErr)
+	})
+
+	t.Run("parent metadata override does not leak into child runs", func(t *testing.T) {
+		parentMeta := []byte(`{"caller":"chat-image","` + constants.ScheduleTimeoutKey.String() + `":"45s"}`)
+		childMeta := injectParentIDs(nil, parentMeta, uuid.New(), uuid.New())
+		got, err := ParseScheduleTimeoutOverride(childMeta)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+}
+
+func TestResolveTaskScheduleTimeout(t *testing.T) {
+	step := &sqlcv1.ListStepsByIdsRow{ScheduleTimeout: "30m"}
+	orchestrator := &sqlcv1.ListStepsByIdsRow{ScheduleTimeout: "72h", IsDagOrchestrator: true}
+	override := "60s"
+	invalid := "bad"
+
+	assert.Equal(t, "60s", resolveTaskScheduleTimeout(step, CreateTaskOpts{ScheduleTimeout: &override}))
+	assert.Equal(t, "90s", resolveTaskScheduleTimeout(step, CreateTaskOpts{
+		AdditionalMetadata: []byte(`{"hatchet__schedule_timeout":"90s"}`),
+	}))
+	assert.Equal(t, "30m", resolveTaskScheduleTimeout(step, CreateTaskOpts{}))
+	assert.Equal(t, "30m", resolveTaskScheduleTimeout(step, CreateTaskOpts{ScheduleTimeout: &invalid}))
+	assert.Equal(t, "72h", resolveTaskScheduleTimeout(orchestrator, CreateTaskOpts{ScheduleTimeout: &override}))
 }

@@ -712,6 +712,14 @@ func (a *AdminServiceImpl) newTriggerOpt(
 		t.Priority = req.Priority
 	}
 
+	scheduleTimeout, err := v1.ParseScheduleTimeoutOverride(req.AdditionalMetadata)
+	if err != nil {
+		return nil, &v1.TriggerOptInvalidArgumentError{
+			Err: err,
+		}
+	}
+	t.ScheduleTimeout = scheduleTimeout
+
 	return &v1.WorkflowNameTriggerOpts{
 		TriggerTaskData: t,
 	}, nil
