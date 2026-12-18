@@ -57,3 +57,23 @@ func TestEventHooksCompletionIgnoresReleasedRuntimeRedeliveryAndStaleAttempts(t 
 	require.Equal(t, 1.0, testutil.ToFloat64(m.completions.WithLabelValues("tenant", "queue", "worker")))
 	require.Equal(t, 1, testutil.CollectAndCount(m.completions))
 }
+
+func TestEventHooksFailureRecordsBoundedQueueAndReasonLabels(t *testing.T) {
+	m := newEventMetrics(prometheus.NewRegistry())
+	m.RecordFailure("tenant", "queue-a", TaskFailureReasonExecution)
+	m.RecordFailure("tenant", "queue-a", TaskFailureReasonExecution)
+	m.RecordFailure("tenant", "queue-b", TaskFailureReasonTimeout)
+	m.RecordFailure("tenant", "queue-b", TaskFailureReasonReassignment)
+	m.RecordFailure("tenant", "queue-c", TaskFailureReasonCreate)
+	m.RecordFailure("tenant", "", TaskFailureReasonExecution)
+	m.RecordFailure("tenant", "queue-a", TaskFailureReason("arbitrary-error-text"))
+	m.RecordFailure("tenant", "queue-a", TaskFailureReason(""))
+
+	require.Equal(t, 2.0, testutil.ToFloat64(m.failures.WithLabelValues("tenant", "queue-a", "execution")))
+	require.Equal(t, 1.0, testutil.ToFloat64(m.failures.WithLabelValues("tenant", "queue-b", "timeout")))
+	require.Equal(t, 1.0, testutil.ToFloat64(m.failures.WithLabelValues("tenant", "queue-b", "reassignment")))
+	require.Equal(t, 1.0, testutil.ToFloat64(m.failures.WithLabelValues("tenant", "queue-c", "create")))
+	require.Equal(t, 1.0, testutil.ToFloat64(m.failures.WithLabelValues("tenant", "unknown", "execution")))
+	require.Equal(t, 2.0, testutil.ToFloat64(m.failures.WithLabelValues("tenant", "queue-a", "unknown")))
+	require.Equal(t, 6, testutil.CollectAndCount(m.failures))
+}

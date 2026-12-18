@@ -10,6 +10,7 @@ the default self-hosted gate does not query the database.
 | `hatchet_task_initial_assignment_delay_seconds` | Scheduler receives committed assignment results | Task creation to assignment handling on retry zero. Covers normal, optimistic, and committed batch assignments. Labels: tenant, queue. |
 | `hatchet_task_dispatch_attempts_total` | Single-task dispatcher send outcome | Labels: tenant, queue, worker, retry bucket `0/1/2/3/4+`, outcome `sent/failed`. One observation per attempted task dispatch, across local optimistic and queued dispatch. |
 | `hatchet_task_worker_completions_total` | Completion transaction returns released runtimes | Current-attempt completions with an actual worker, excluding DAG orchestrators. Labels: tenant, queue, worker. |
+| `hatchet_task_failures_total` | Terminal task failure processing and failed-on-create signaling | Terminal failures attributed by queue and bounded reason (`execution`, `timeout`, `reassignment`, `create`, or `unknown`), excluding retried attempts. Labels: tenant, queue, reason. |
 
 Creation/success/final-failure counts remain available as the existing
 `hatchet_created_tasks_total`, `hatchet_succeeded_tasks_total`, and
@@ -39,6 +40,11 @@ as `hatchet_dispatch_to_worker_failures_total`.
 - Rate windows use observation time. They do not reproduce a historical cohort's
   eventual state. In particular, successful retry attempts divided by all retry
   attempts is not the recovery percentage of initially failed tasks.
+- The failure hook runs on terminal failures only (after retries are exhausted
+  or when a task is created directly in the failed state), including operator
+  step children that finalize without an internal event. Retried attempts and
+  stale retry reports are excluded. Missing or empty queue names fall back to
+  `unknown` so totals still reconcile with `hatchet_tenant_failed_tasks`.
 - Do not use task IDs, run IDs, raw errors, prompts, or metadata as labels. Worker
   IDs are the registered Worker identities; monitor cardinality if registration
   churn is high.
@@ -57,6 +63,8 @@ histogram_quantile(0.95,
 )
 
 sum by (queue, worker_id) (rate(hatchet_task_worker_completions_total[1m]))
+
+sum by (queue, reason) (increase(hatchet_task_failures_total[5m]))
 
 sum(increase(hatchet_task_dispatch_attempts_total{retry_bucket="0",outcome="failed"}[5m]))
 /

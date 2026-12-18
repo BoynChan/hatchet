@@ -510,12 +510,13 @@ func (s *OLAPSignaler) signalTasksCreatedAndFailed(ctx context.Context, tenantId
 	go func() { // #nosec G118 -- fire-and-forget metric recording, intentionally decoupled from request context
 		tenantMetricsEnabled := s.promGate.Enabled(context.Background(), tenantId)
 
-		for range tasks {
+		for _, task := range tasks {
 			prometheus.CreatedTasks.Inc()
 			prometheus.FailedTasks.Inc()
 			if tenantMetricsEnabled {
 				prometheus.TenantCreatedTasks.WithLabelValues(tenantId.String()).Inc()
 				prometheus.TenantFailedTasks.WithLabelValues(tenantId.String()).Inc()
+				prometheus.EventHooks.RecordFailure(tenantId.String(), task.Queue, prometheus.TaskFailureReasonCreate)
 			}
 		}
 	}()

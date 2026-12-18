@@ -23,3 +23,40 @@ func completionMetricWorker(released *sqlcv1.ReleaseTasksRow, reportedWorker uui
 	}
 	return reportedWorker
 }
+
+type failureAttempt struct {
+	id    int64
+	retry int32
+}
+
+type failureQueueIndex struct {
+	byAttempt map[failureAttempt]string
+	byTaskID  map[int64]string
+}
+
+func indexReleasedTaskQueues(released []*sqlcv1.ReleaseTasksRow) failureQueueIndex {
+	idx := failureQueueIndex{
+		byAttempt: make(map[failureAttempt]string, len(released)),
+		byTaskID:  make(map[int64]string, len(released)),
+	}
+	for _, row := range released {
+		if row == nil || row.Queue == "" {
+			continue
+		}
+		idx.byAttempt[failureAttempt{id: row.ID, retry: row.RetryCount}] = row.Queue
+		if row.IsCurrentRetry || idx.byTaskID[row.ID] == "" {
+			idx.byTaskID[row.ID] = row.Queue
+		}
+	}
+	return idx
+}
+
+func (idx failureQueueIndex) queueFor(taskID int64, retry int32) string {
+	if q := idx.byAttempt[failureAttempt{id: taskID, retry: retry}]; q != "" {
+		return q
+	}
+	if q := idx.byTaskID[taskID]; q != "" {
+		return q
+	}
+	return "unknown"
+}

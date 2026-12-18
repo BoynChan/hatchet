@@ -6,6 +6,17 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+// TaskFailureReason identifies the bounded lifecycle path that produced a
+// terminal task failure.
+type TaskFailureReason string
+
+const (
+	TaskFailureReasonExecution    TaskFailureReason = "execution"
+	TaskFailureReasonTimeout      TaskFailureReason = "timeout"
+	TaskFailureReasonReassignment TaskFailureReason = "reassignment"
+	TaskFailureReasonCreate       TaskFailureReason = "create"
+)
+
 // EventHooks records observations from committed lifecycle operations. It performs
 // no I/O and deliberately has no task/run identifiers in its metric labels.
 var EventHooks = newEventMetrics(prometheus.DefaultRegisterer)
@@ -14,6 +25,7 @@ type eventMetrics struct {
 	assignmentDelay *prometheus.HistogramVec
 	dispatches      *prometheus.CounterVec
 	completions     *prometheus.CounterVec
+	failures        *prometheus.CounterVec
 }
 
 func newEventMetrics(reg prometheus.Registerer) *eventMetrics {
@@ -31,8 +43,12 @@ func newEventMetrics(reg prometheus.Registerer) *eventMetrics {
 			Name: "hatchet_task_worker_completions_total",
 			Help: "Committed completions releasing a current worker runtime, including tasks whose slots were released early.",
 		}, []string{"tenant_id", "queue", "worker_id"}),
+		failures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "hatchet_task_failures_total",
+			Help: "Terminal task failures attributed by queue and failure reason, excluding retried attempts.",
+		}, []string{"tenant_id", "queue", "reason"}),
 	}
-	reg.MustRegister(m.assignmentDelay, m.dispatches, m.completions)
+	reg.MustRegister(m.assignmentDelay, m.dispatches, m.completions, m.failures)
 	return m
 }
 
@@ -80,4 +96,20 @@ func (m *eventMetrics) RecordCompletion(tenant, queue, worker string, currentRet
 		return
 	}
 	m.completions.WithLabelValues(tenant, queue, worker).Inc()
+}
+
+func normalizeFailureReason(reason TaskFailureReason) string {
+	switch reason {
+	case TaskFailureReasonExecution, TaskFailureReasonTimeout, TaskFailureReasonReassignment, TaskFailureReasonCreate:
+		return string(reason)
+	default:
+		return "unknown"
+	}
+}
+
+func (m *eventMetrics) RecordFailure(tenant, queue string, reason TaskFailureReason) {
+	if queue == "" {
+		queue = "unknown"
+	}
+	m.failures.WithLabelValues(tenant, queue, normalizeFailureReason(reason)).Inc()
 }
