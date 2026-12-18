@@ -12,6 +12,7 @@ const (
 	CronExpressionKey  MetadataKey = "hatchet__cron_expression"
 	CronNameKey        MetadataKey = "hatchet__cron_name"
 	CronScheduledAtKey MetadataKey = "hatchet__cron_scheduled_at"
+	ScheduleTimeoutKey MetadataKey = "hatchet__schedule_timeout"
 )
 
 func (k MetadataKey) String() string {

@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"github.com/hatchet-dev/hatchet/pkg/repository/sqlchelpers"
 	"github.com/hatchet-dev/hatchet/pkg/repository/sqlcv1"
 	"github.com/hatchet-dev/hatchet/pkg/telemetry"
+	"github.com/hatchet-dev/hatchet/pkg/validator"
 )
 
 type EventTriggerOpts struct {
@@ -75,6 +77,9 @@ type TriggerTaskData struct {
 
 	// (optional) the priority of the task
 	Priority *int32 `json:"priority"`
+
+	// (optional) per-run override for task schedule_timeout (e.g. "60s", "5m")
+	ScheduleTimeout *string `json:"schedule_timeout,omitempty"`
 
 	// (optional) the event that triggered the run (used by DAG operator to pass the orchestrator's event on to its steps)
 	TriggeringEventExternalId *uuid.UUID `json:"triggering_event_external_id,omitempty"`
@@ -743,6 +748,7 @@ type triggerTuple struct {
 	parentTaskId              *int64
 	parentExternalId          *uuid.UUID
 	priority                  *int32
+	scheduleTimeout           *string
 	externalId                uuid.UUID
 	workflowVersionId         uuid.UUID
 	workflowName              string
@@ -1493,6 +1499,7 @@ func (r *sharedRepository) triggerWorkflowsWrite(
 						ChildIndex:                tuple.childIndex,
 						ChildKey:                  tuple.childKey,
 						Priority:                  tuple.priority,
+						ScheduleTimeout:           tuple.scheduleTimeout,
 						DesiredWorkerLabels:       labels,
 						TriggeringEventExternalId: tuple.triggeringEventExternalId,
 						TriggeringEventKey:        tuple.triggeringEventKey,
@@ -3075,6 +3082,7 @@ func (r *sharedRepository) prepareTriggerFromWorkflowNames(ctx context.Context, 
 				childIndex:                opt.ChildIndex,
 				childKey:                  opt.ChildKey,
 				priority:                  opt.Priority,
+				scheduleTimeout:           opt.ScheduleTimeout,
 				desiredWorkerLabels:       opt.DesiredWorkerLabels,
 				triggeringEventExternalId: opt.TriggeringEventExternalId,
 				triggeringEventKey:        opt.TriggeringEventKey,
@@ -3139,6 +3147,7 @@ func (r *sharedRepository) prepareTriggerFromWorkflowNames(ctx context.Context, 
 				childIndex:                opt.ChildIndex,
 				childKey:                  opt.ChildKey,
 				priority:                  opt.Priority,
+				scheduleTimeout:           opt.ScheduleTimeout,
 				desiredWorkerLabels:       opt.DesiredWorkerLabels,
 				triggeringEventExternalId: opt.TriggeringEventExternalId,
 				triggeringEventKey:        opt.TriggeringEventKey,
@@ -3165,6 +3174,56 @@ type TriggerOptInvalidArgumentError struct {
 
 func (r *TriggerOptInvalidArgumentError) Error() string {
 	return fmt.Sprintf("err %v", r.Err)
+}
+
+// ValidateScheduleTimeout checks that raw is a strictly positive duration in the
+// grammar supported by PostgreSQL's convert_duration_to_interval (e.g. "30s", "5m").
+func ValidateScheduleTimeout(raw string) error {
+	if raw == "" || !validator.DurationRegex.MatchString(raw) {
+		return fmt.Errorf("%s must be a valid duration (e.g. \"60s\", \"5m\"), got %q", constants.ScheduleTimeoutKey, raw)
+	}
+
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("%s must be a valid duration: %w", constants.ScheduleTimeoutKey, err)
+	}
+
+	if d <= 0 {
+		return fmt.Errorf("%s must be greater than 0, got %q", constants.ScheduleTimeoutKey, raw)
+	}
+
+	return nil
+}
+
+// ParseScheduleTimeoutOverride extracts and validates the optional per-run
+// schedule_timeout override from additional_metadata[constants.ScheduleTimeoutKey].
+func ParseScheduleTimeoutOverride(additionalMetadata []byte) (*string, error) {
+	trimmed := bytes.TrimSpace(additionalMetadata)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+
+	var meta map[string]any
+	if err := json.Unmarshal(trimmed, &meta); err != nil || meta == nil {
+		// Leave malformed JSON reporting to ValidateJSONB.
+		return nil, nil
+	}
+
+	raw, exists := meta[constants.ScheduleTimeoutKey.String()]
+	if !exists {
+		return nil, nil
+	}
+
+	val, ok := raw.(string)
+	if !ok {
+		return nil, fmt.Errorf("%s must be a duration string", constants.ScheduleTimeoutKey)
+	}
+
+	if err := ValidateScheduleTimeout(val); err != nil {
+		return nil, err
+	}
+
+	return &val, nil
 }
 
 // operator DAG steps are standalone tasks under an orchestrator rather than rows in a v1_dag, so
@@ -3240,6 +3299,14 @@ func (r *sharedRepository) NewTriggerTaskData(
 		}
 		t.Priority = req.Priority
 	}
+
+	scheduleTimeout, err := ParseScheduleTimeoutOverride(t.AdditionalMetadata)
+	if err != nil {
+		return nil, &TriggerOptInvalidArgumentError{
+			Err: err,
+		}
+	}
+	t.ScheduleTimeout = scheduleTimeout
 
 	if parentTask != nil {
 		// DAG steps keep ExternalID, so children attach to the step that spawned them and each
